@@ -1,0 +1,780 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>简行·时停垂直切片</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: #0b0f14;
+    color: #e5e7eb;
+    font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  }
+  #gameWrap {
+    max-width: 960px;
+    margin: 0 auto;
+    position: relative;
+  }
+  #statusBar {
+    padding: 8px 12px;
+    background: #111827;
+    font-size: 14px;
+    border-bottom: 1px solid #1f2937;
+    letter-spacing: 0.5px;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: auto;
+    background: #0f172a;
+  }
+  #logPanel {
+    background: #111827;
+    border-top: 1px solid #1f2937;
+  }
+  .log-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 6px 12px;
+    font-size: 13px;
+    color: #9ca3af;
+  }
+  #toggleHistoryBtn {
+    background: #1f2937;
+    color: #e5e7eb;
+    border: 1px solid #374151;
+    border-radius: 4px;
+    padding: 3px 10px;
+    cursor: pointer;
+    font-size: 12px;
+  }
+  #toggleHistoryBtn:hover { background: #374151; }
+  #logList {
+    max-height: 110px;
+    overflow-y: auto;
+    padding: 0 12px 8px;
+    font-size: 12px;
+    line-height: 1.6;
+  }
+  #logPanel.expanded #logList {
+    max-height: 260px;
+  }
+  .log-item { white-space: pre-wrap; }
+  .log-item.alert { color: #ff6b6b; }
+  .log-item.correction { color: #ffd166; }
+  .log-item.system { color: #7dd3fc; }
+  .log-item.action { color: #a7f3d0; }
+  .log-item.info { color: #cbd5e1; }
+
+  #modal {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,.7);
+    align-items: center;
+    justify-content: center;
+    z-index: 10;
+  }
+  .modal-card {
+    background: #111827;
+    border: 1px solid #374151;
+    border-radius: 8px;
+    max-width: 560px;
+    padding: 20px;
+    color: #e5e7eb;
+  }
+  .modal-card h2 {
+    margin: 0 0 12px;
+    font-size: 18px;
+    color: #7dd3fc;
+  }
+  #modalBody {
+    white-space: pre-line;
+    font-size: 14px;
+    line-height: 1.8;
+    color: #cbd5e1;
+  }
+  #modalConfirm {
+    margin-top: 16px;
+    background: #2563eb;
+    color: white;
+    border: 0;
+    border-radius: 4px;
+    padding: 8px 18px;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+
+<div id="gameWrap">
+  <div id="statusBar"></div>
+  <canvas id="game" width="960" height="540"></canvas>
+  <div id="logPanel">
+    <div class="log-header">
+      <span>消息日志</span>
+      <button id="toggleHistoryBtn">展开历史</button>
+    </div>
+    <div id="logList"></div>
+  </div>
+</div>
+
+<div id="modal">
+  <div class="modal-card">
+    <h2>【世界使者】</h2>
+    <div id="modalBody"></div>
+    <button id="modalConfirm">确认</button>
+  </div>
+</div>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const statusBar = document.getElementById('statusBar');
+const logPanel = document.getElementById('logPanel');
+const logList = document.getElementById('logList');
+const toggleBtn = document.getElementById('toggleHistoryBtn');
+const modal = document.getElementById('modal');
+const modalBody = document.getElementById('modalBody');
+const modalConfirm = document.getElementById('modalConfirm');
+
+const W = 960, H = 540;
+const ALERT_RADIUS = 100;
+const INTERACT_RADIUS = 70;
+
+const RUN_SPEED = 180;
+const WALK_SPEED = 90;
+// 原看守追击移速150，调整为十分之七：150 * 0.7 = 105
+const GUARD_CHASE_SPEED = 105;
+const CAPTURE_RADIUS = 26;
+
+const keys = new Set();
+
+let phase = 'RUNNING';          // RUNNING | FREEZE | CORRECTION | WORLD_MESSENGER | RETURN_ALPHA
+let space = 'beta';             // beta | alpha
+let useCount = 0;
+let timeLeft = 0;
+let violation = 0;
+let pendingChanges = [];
+let correctionTimer = 0;
+let pendingWorldMessenger = false;
+let worldMessengerShown = false;
+let whisperTriggered = false;
+let coresNotified = false;
+let shakeTime = 0;
+
+let historyExpanded = false;
+let messageHistory = [];
+let actionCount = 1;
+
+const player = {
+  x: 120,
+  y: 300,
+  r: 14,
+  running: true
+};
+
+const objects = [
+  { id: 'guard_a', name: '看守A', type: 'guard', initX: 420, initY: 250, x: 420, y: 250, done: false, changedThisFreeze: false, pendingState: null, alerted: false, alertPulse: 0 },
+  { id: 'guard_b', name: '看守B', type: 'guard', initX: 420, initY: 350, x: 420, y: 350, done: false, changedThisFreeze: false, pendingState: null, alerted: false, alertPulse: 0 },
+  { id: 'core_1', name: '培养仓核心1', type: 'core', initX: 620, initY: 200, x: 620, y: 200, done: false, changedThisFreeze: false, pendingState: null },
+  { id: 'core_2', name: '培养仓核心2', type: 'core', initX: 620, initY: 300, x: 620, y: 300, done: false, changedThisFreeze: false, pendingState: null },
+  { id: 'core_3', name: '培养仓核心3', type: 'core', initX: 620, initY: 400, x: 620, y: 400, done: false, changedThisFreeze: false, pendingState: null },
+  { id: 'monitor', name: '监控', type: 'monitor', initX: 700, initY: 120, x: 700, y: 120, done: false, changedThisFreeze: false, pendingState: null },
+  { id: 'door', name: '实验室门', type: 'door', initX: 820, initY: 300, x: 820, y: 300, done: false, changedThisFreeze: false, pendingState: null },
+  { id: 'scooter', name: '量子漫游者测试件', type: 'push', initX: 300, initY: 300, x: 300, y: 300, done: false, changedThisFreeze: false, pendingState: null }
+];
+
+function dist(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  }[c]));
+}
+
+function logMessage(text, type = 'info') {
+  messageHistory.push({ text, type });
+  if (messageHistory.length > 200) messageHistory.shift();
+  renderLog();
+}
+
+function renderLog() {
+  const list = historyExpanded ? messageHistory : messageHistory.slice(-5);
+  logList.innerHTML = list.map(m =>
+    `<div class="log-item ${m.type}">${escapeHtml(m.text)}</div>`
+  ).join('');
+  logList.scrollTop = logList.scrollHeight;
+  toggleBtn.textContent = historyExpanded ? '收起历史' : '展开历史';
+}
+
+toggleBtn.addEventListener('click', () => {
+  historyExpanded = !historyExpanded;
+  logPanel.classList.toggle('expanded', historyExpanded);
+  renderLog();
+});
+
+function formatTime(s) {
+  const v = Math.max(0, Math.ceil(s));
+  const m = Math.floor(v / 60);
+  const sec = v % 60;
+  return `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+}
+
+function updateHUD() {
+  const phaseName = {
+    RUNNING: '运行中',
+    FREEZE: '时间暂停',
+    CORRECTION: '认知修正',
+    WORLD_MESSENGER: '世界使者',
+    RETURN_ALPHA: '已回归α'
+  }[phase] || phase;
+
+  statusBar.textContent =
+    `时空：${space === 'beta' ? 'β' : 'α'}｜异能次数：${useCount}/3｜状态：${phaseName}｜移速：${player.running ? '奔跑' : '行走'}｜违和值：${violation}｜第${actionCount}次行动`;
+}
+
+function resetObjects() {
+  objects.forEach(o => {
+    o.x = o.initX;
+    o.y = o.initY;
+    o.done = false;
+    o.changedThisFreeze = false;
+    o.pendingState = null;
+    o.alerted = false;
+    o.alertPulse = 0;
+  });
+}
+
+function resetRun(keepLog) {
+  phase = 'RUNNING';
+  space = 'beta';
+  useCount = 0;
+  timeLeft = 0;
+  violation = 0;
+  pendingChanges = [];
+  correctionTimer = 0;
+  pendingWorldMessenger = false;
+  worldMessengerShown = false;
+  whisperTriggered = false;
+  coresNotified = false;
+  shakeTime = 0;
+
+  player.x = 120;
+  player.y = 300;
+  player.running = true;
+
+  resetObjects();
+
+  modal.style.display = 'none';
+
+  if (!keepLog) {
+    messageHistory = [];
+  }
+
+  renderLog();
+  updateHUD();
+}
+
+function resetGame() {
+  actionCount = 1;
+  resetRun(false);
+  logMessage('第1次行动开始。', 'info');
+}
+
+function handleCaptured(guardName) {
+  const current = actionCount;
+  logMessage(`第${current}次行动失败：被${guardName}追上，场景重置。`, 'alert');
+  actionCount++;
+  resetRun(true);
+  logMessage(`第${actionCount}次行动开始。`, 'info');
+}
+
+function enterFreeze() {
+  phase = 'FREEZE';
+  timeLeft = 60;
+  pendingChanges = [];
+
+  objects.forEach(o => {
+    if (!o.done) o.changedThisFreeze = false;
+
+    if (o.type === 'guard') {
+      o.alerted = false;
+      o.alertPulse = 0;
+    }
+  });
+
+  shakeTime = 0.3;
+  logMessage('【时间暂停】已发动。当前时空：β。', 'system');
+}
+
+function endFreeze() {
+  if (phase !== 'FREEZE') return;
+  phase = 'CORRECTION';
+  correctionTimer = 1.2;
+
+  applyPendingChanges();
+  useCount++;
+
+  logMessage(`【异能系统】您已使用${useCount}次异能。当前时空：β。`, 'system');
+
+  if (useCount >= 3 && !worldMessengerShown) {
+    pendingWorldMessenger = true;
+  }
+}
+
+function applyPendingChanges() {
+  const texts = [];
+
+  for (const o of pendingChanges) {
+    o.done = true;
+    o.changedThisFreeze = false;
+    o.pendingState = null;
+
+    if (o.type === 'guard') {
+      violation += 10;
+      texts.push(`${o.name}突发昏厥（认知修正）`);
+    } else if (o.type === 'monitor') {
+      violation += 5;
+      texts.push('监控设备故障（认知修正）');
+    } else if (o.type === 'door') {
+      texts.push('实验室门机械故障（认知修正）');
+    } else if (o.type === 'push') {
+      o.x = 520;
+      o.y = 300;
+      violation += 5;
+      texts.push('量子漫游者事故原因调查中（认知修正）');
+    } else if (o.type === 'core') {
+      texts.push(`${o.name}连接被切断（时停中操作）`);
+    }
+  }
+
+  const cores = objects.filter(o => o.type === 'core');
+  if (cores.length === 3 && cores.every(c => c.done) && !coresNotified) {
+    coresNotified = true;
+    violation += 20;
+    texts.push('实验体同时爆体（认知修正）');
+  }
+
+  if (violation >= 30 && !whisperTriggered) {
+    whisperTriggered = true;
+    texts.push('易睢：这件事合理到……有违和感。');
+  }
+
+  texts.forEach(t => logMessage(t, 'correction'));
+  pendingChanges = [];
+}
+
+function interactNearest() {
+  if (phase !== 'FREEZE') return;
+
+  let nearest = null;
+  let min = Infinity;
+
+  for (const o of objects) {
+    if (o.done || o.changedThisFreeze) continue;
+    const d = dist(player, o);
+    if (d <= INTERACT_RADIUS && d < min) {
+      min = d;
+      nearest = o;
+    }
+  }
+
+  if (!nearest) {
+    logMessage('附近没有可交互对象。', 'info');
+    return;
+  }
+
+  nearest.changedThisFreeze = true;
+  nearest.pendingState = 'done';
+  pendingChanges.push(nearest);
+  logMessage(`时停中：对${nearest.name}执行了交互。`, 'action');
+}
+
+function showWorldMessenger() {
+  phase = 'WORLD_MESSENGER';
+  modalBody.innerText =
+`整个世界由诸多时空构成。
+在时空α中，并不存在异能。
+时空β原主的“时间暂停”由世界系统正常分配；你在α收到的测试网站是BUG误推，只做检测匹配，不赋予异能。
+你获得的只是异能波动产生的“残响”，仅能在β使用；回归α后残响失效，异能不可发动。
+【时空错乱】在生理上表现为能量来源组织【心脏】的剧烈震动。`;
+  modal.style.display = 'flex';
+}
+
+modalConfirm.addEventListener('click', () => {
+  modal.style.display = 'none';
+  worldMessengerShown = true;
+  phase = 'RUNNING';
+  logMessage('世界使者：解释已确认。', 'system');
+});
+
+function tryReturnAlpha() {
+  if (phase !== 'RUNNING') return;
+
+  if (space !== 'beta') {
+    logMessage('当前已在α时空。', 'info');
+    return;
+  }
+
+  if (useCount < 3 || !worldMessengerShown) {
+    logMessage('需使用3次异能并确认世界使者解释后才能触发回归。', 'info');
+    return;
+  }
+
+  space = 'alpha';
+  phase = 'RETURN_ALPHA';
+  logMessage('BUG修复完成。残响失效。当前时空：α。时间暂停不可发动。', 'system');
+}
+
+function onSpace() {
+  if (phase === 'FREEZE') {
+    endFreeze();
+    return;
+  }
+
+  if (phase === 'WORLD_MESSENGER' || phase === 'CORRECTION') return;
+
+  if (space === 'alpha') {
+    logMessage('残响不可用：当前时空α。', 'alert');
+    return;
+  }
+
+  if (useCount >= 3) {
+    logMessage('异能次数已耗尽。', 'alert');
+    return;
+  }
+
+  if (phase === 'RUNNING') {
+    enterFreeze();
+  }
+}
+
+function update(dt) {
+  const canMove = phase === 'RUNNING' || phase === 'FREEZE' || phase === 'RETURN_ALPHA';
+
+  if (canMove) {
+    let dx = 0, dy = 0;
+    if (keys.has('KeyW') || keys.has('ArrowUp')) dy -= 1;
+    if (keys.has('KeyS') || keys.has('ArrowDown')) dy += 1;
+    if (keys.has('KeyA') || keys.has('ArrowLeft')) dx -= 1;
+    if (keys.has('KeyD') || keys.has('ArrowRight')) dx += 1;
+
+    if (dx !== 0 || dy !== 0) {
+      const len = Math.hypot(dx, dy);
+      dx /= len;
+      dy /= len;
+      const speed = player.running ? RUN_SPEED : WALK_SPEED;
+      player.x += dx * speed * dt;
+      player.y += dy * speed * dt;
+    }
+
+    player.x = Math.max(20, Math.min(W - 20, player.x));
+    player.y = Math.max(20, Math.min(H - 20, player.y));
+  }
+
+  if (phase === 'RUNNING') {
+    for (const o of objects) {
+      if (o.type !== 'guard') continue;
+
+      if (o.done || o.changedThisFreeze) {
+        o.alerted = false;
+        o.alertPulse = 0;
+        continue;
+      }
+
+      const d = dist(player, o);
+
+      if (!o.alerted && d <= ALERT_RADIUS) {
+        o.alerted = true;
+        o.alertPulse = 1;
+        logMessage(`${o.name}发现了你`, 'alert');
+      }
+
+      if (o.alerted) {
+        const dx = player.x - o.x;
+        const dy = player.y - o.y;
+        const len = Math.hypot(dx, dy) || 1;
+
+        if (d > CAPTURE_RADIUS) {
+          o.x += (dx / len) * GUARD_CHASE_SPEED * dt;
+          o.y += (dy / len) * GUARD_CHASE_SPEED * dt;
+          o.x = Math.max(20, Math.min(W - 20, o.x));
+          o.y = Math.max(20, Math.min(H - 20, o.y));
+        }
+
+        const nd = dist(player, o);
+        if (nd <= CAPTURE_RADIUS) {
+          handleCaptured(o.name);
+          return;
+        }
+      }
+
+      if (o.alertPulse > 0) o.alertPulse -= dt;
+    }
+  }
+
+  if (phase === 'FREEZE') {
+    timeLeft -= dt;
+    if (timeLeft <= 0) {
+      timeLeft = 0;
+      endFreeze();
+    }
+  }
+
+  if (phase === 'CORRECTION') {
+    correctionTimer -= dt;
+    if (correctionTimer <= 0) {
+      if (pendingWorldMessenger) {
+        pendingWorldMessenger = false;
+        showWorldMessenger();
+      } else {
+        phase = 'RUNNING';
+      }
+    }
+  }
+
+  if (shakeTime > 0) shakeTime -= dt;
+
+  updateHUD();
+}
+
+function drawObject(o) {
+  const freeze = phase === 'FREEZE';
+  const preview = o.changedThisFreeze;
+  const done = o.done || preview;
+  const showAlert = o.alerted && phase !== 'FREEZE';
+
+  let x = o.x;
+  let y = o.y;
+
+  if (o.type === 'push' && preview) {
+    x = 520;
+    y = 300;
+  }
+
+  ctx.save();
+  ctx.lineWidth = preview ? 3 : 2;
+  ctx.strokeStyle = preview ? '#facc15' : (showAlert ? '#ff4d4f' : '#334155');
+
+  if (o.type === 'guard') {
+    if (done) {
+      ctx.fillStyle = freeze ? '#8b8b8b' : '#7f1d1d';
+      ctx.fillRect(x - 22, y - 6, 44, 12);
+      ctx.strokeRect(x - 22, y - 6, 44, 12);
+    } else {
+      ctx.fillStyle = freeze ? '#8b8b8b' : (showAlert ? '#ff6b6b' : '#e06c75');
+      ctx.fillRect(x - 16, y - 16, 32, 32);
+      ctx.strokeRect(x - 16, y - 16, 32, 32);
+
+      if (showAlert) {
+        ctx.fillStyle = '#ff4d4f';
+        ctx.font = 'bold 22px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('!', x, y - 22);
+      }
+    }
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '12px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(o.name, x, y + 30);
+
+  } else if (o.type === 'core') {
+    ctx.beginPath();
+    ctx.arc(x, y, 16, 0, Math.PI * 2);
+    ctx.fillStyle = done
+      ? (freeze ? '#6b7280' : '#4c1d95')
+      : (freeze ? '#8b8b8b' : '#a855f7');
+    ctx.fill();
+    ctx.stroke();
+
+    if (done) {
+      ctx.strokeStyle = '#f87171';
+      ctx.beginPath();
+      ctx.moveTo(x - 8, y - 8);
+      ctx.lineTo(x + 8, y + 8);
+      ctx.moveTo(x + 8, y - 8);
+      ctx.lineTo(x - 8, y + 8);
+      ctx.stroke();
+    }
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '12px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(o.name, x, y + 30);
+
+  } else if (o.type === 'monitor') {
+    ctx.fillStyle = done
+      ? (freeze ? '#6b7280' : '#374151')
+      : (freeze ? '#8b8b8b' : '#38bdf8');
+    ctx.fillRect(x - 18, y - 12, 36, 24);
+    ctx.strokeRect(x - 18, y - 12, 36, 24);
+
+    if (done) {
+      ctx.strokeStyle = '#f87171';
+      ctx.beginPath();
+      ctx.moveTo(x - 16, y - 10);
+      ctx.lineTo(x + 16, y + 10);
+      ctx.stroke();
+    }
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '12px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(o.name, x, y + 24);
+
+  } else if (o.type === 'door') {
+    ctx.fillStyle = done
+      ? (freeze ? '#6b7280' : '#166534')
+      : (freeze ? '#8b8b8b' : '#475569');
+    ctx.fillRect(x - 12, y - 28, 24, 56);
+    ctx.strokeRect(x - 12, y - 28, 24, 56);
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '12px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(o.name, x, y + 44);
+
+  } else if (o.type === 'push') {
+    ctx.beginPath();
+    ctx.moveTo(x - 18, y);
+    ctx.lineTo(x + 18, y - 12);
+    ctx.lineTo(x + 18, y + 12);
+    ctx.closePath();
+    ctx.fillStyle = done
+      ? (freeze ? '#6b7280' : '#78350f')
+      : (freeze ? '#8b8b8b' : '#f59e0b');
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '12px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(o.name, x, y + 28);
+  }
+
+  ctx.restore();
+}
+
+function drawPlayer() {
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(player.x, player.y, player.r, 0, Math.PI * 2);
+  ctx.fillStyle = player.running ? '#38bdf8' : '#60a5fa';
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = '#e0f2fe';
+  ctx.stroke();
+
+  ctx.fillStyle = '#e0f2fe';
+  ctx.font = '12px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(`简行·${player.running ? '奔跑' : '行走'}`, player.x, player.y + 30);
+  ctx.restore();
+}
+
+function draw() {
+  ctx.save();
+
+  if (shakeTime > 0) {
+    const s = shakeTime * 10;
+    ctx.translate((Math.random() - 0.5) * s, (Math.random() - 0.5) * s);
+  }
+
+  ctx.clearRect(-20, -20, W + 40, H + 40);
+
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#111827');
+  g.addColorStop(1, '#0b1220');
+  ctx.fillStyle = g;
+  ctx.fillRect(-20, -20, W + 40, H + 40);
+
+  ctx.strokeStyle = '#1f2937';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(40, 40, 880, 460);
+
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 1;
+  for (let x = 80; x < W; x += 80) {
+    ctx.beginPath();
+    ctx.moveTo(x, 40);
+    ctx.lineTo(x, 500);
+    ctx.stroke();
+  }
+
+  for (const o of objects) drawObject(o);
+
+  if (phase === 'FREEZE') {
+    ctx.fillStyle = 'rgba(120,120,120,0.35)';
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  drawPlayer();
+
+  if (phase === 'FREEZE') {
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(250, 12, 460, 44);
+    ctx.fillStyle = '#f87171';
+    ctx.font = 'bold 20px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(
+      `【时间暂停】${formatTime(timeLeft)} 可随时中止｜E交互｜空格中止`,
+      W / 2,
+      40
+    );
+  }
+
+  ctx.restore();
+}
+
+window.addEventListener('keydown', e => {
+  const codes = [
+    'Space', 'KeyW', 'KeyA', 'KeyS', 'KeyD',
+    'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+    'KeyE', 'KeyR', 'KeyT', 'ShiftLeft', 'ShiftRight'
+  ];
+
+  if (codes.includes(e.code)) e.preventDefault();
+  if (e.repeat) return;
+
+  keys.add(e.code);
+
+  if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+    player.running = !player.running;
+    logMessage(player.running ? '切换为奔跑状态。' : '切换为行走状态。', 'info');
+  }
+
+  if (e.code === 'Space') onSpace();
+  if (e.code === 'KeyE') interactNearest();
+  if (e.code === 'KeyR') resetGame();
+  if (e.code === 'KeyT') tryReturnAlpha();
+});
+
+window.addEventListener('keyup', e => {
+  keys.delete(e.code);
+});
+
+let last = performance.now();
+
+function loop(now) {
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+resetGame();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
